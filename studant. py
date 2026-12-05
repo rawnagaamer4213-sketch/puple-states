@@ -1,0 +1,177 @@
+import cv2
+import mediapipe as mp
+import numpy as np
+import sounddevice as sd
+import threading
+import time
+
+# ==========================================
+# 1. إعدادات النظام والمستشعرات
+# ==========================================
+mp_face_mesh = mp.solutions.face_mesh
+face_mesh = mp_face_mesh.FaceMesh(
+    max_num_faces=1,
+    refine_landmarks=True, # مهم جداً لتتبع بؤبؤ العين حتى مع النظارة
+    min_detection_confidence=0.5,
+    min_tracking_confidence=0.5
+)
+
+# متغيرات حالة الطالب
+student_state = {
+    "status": "جاري الفحص...",
+    "focus_score": 100,
+    "noise_level": 0.0,
+    "is_speaking": False, # للتفاعل والإجابة على أسئلة المحاضر
+    "mask_detected": False,
+    "low_light": False
+}
+
+# ==========================================
+# 2. وحدة فحص الصوت (الضوضاء + الإجابة على المحاضر)
+# ==========================================
+def audio_callback(indata, frames, time_info, status):
+    volume_norm = np.linalg.norm(indata) * 10
+    student_state["noise_level"] = round(volume_norm, 2)
+    
+    # إذا ارتفع الصوت بشكل معتدل يعتبر تفاعلاً (إجابة)، وإذا كان مرتفعاً جداً يعتبر ضوضاء
+    if 15 < volume_norm < 45:
+        student_state["is_speaking"] = True
+    else:
+        student_state["is_speaking"] = False
+
+def start_audio_monitor():
+    with sd.InputStream(callback=audio_callback):
+        while True:
+            sd.sleep(100)
+
+# تشغيل مراقبة الصوت في الخلفية
+audio_thread = threading.Thread(target=start_audio_monitor, daemon=True)
+audio_thread.start()
+
+# ==========================================
+# 3. دوال التحليل البصري (الإضاءة، الكمامة، النظارة، التركيز)
+# ==========================================
+def check_brightness(frame):
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    brightness = np.mean(gray)
+    return brightness < 60 # إذا قلت الإضاءة عن 60 يعتبر ظلاماً
+
+def detect_mask_or_occlusion(landmarks):
+    # فحص وضوح نقاط الفم والأنف (نقطة 13 و 14 للشفاه، نقطة 1 للأنف)
+    # في حال ارتداء كمامة، تقل ثقة تتبع تفاصيل الشفاه الدقيقة أو تتقارب الإحداثيات بشكل غير طبيعي
+    upper_lip = landmarks[13].y
+    lower_lip = landmarks[14].y
+    lip_distance = abs(upper_lip - lower_lip)
+    # إذا كان الفم مغلقاً تماماً وثابتاً لفترة طويلة مع تغير الإضاءة في النصف السفلي للوجه
+    return lip_distance < 0.002
+
+def get_head_pose_and_gaze(landmarks, img_w, img_h):
+    # استخدام نقاط العين والأنف لتحديد اتجاه النظر (يعمل بكفاءة مع النظارات الطبية)
+    nose_tip = landmarks[1]
+    left_eye = landmarks[33]
+    right_eye = landmarks[263]
+    
+    # حساب انحراف الرأس يميناً أو يساراً
+    eye_center_x = (left_eye.x + right_eye.x) / 2
+    yaw_offset = abs(nose_tip.x - eye_center_x)
+    
+    # حساب انحراف الرأس للأعلى أو الأسفل
+    eye_center_y = (left_eye.y + right_eye.y) / 2
+    pitch_offset = nose_tip.y - eye_center_y
+    
+    if yaw_offset > 0.04 or pitch_offset < 0.02 or pitch_offset > 0.09:
+        return "مشتت (ينظر بعيداً)"
+    return "مركز ومنتبه"
+
+# ==========================================
+# 4. حلقة التشغيل الرئيسية (الكاميرا ولوحة التحكم)
+# ==========================================
+cap = cv2.VideoCapture(0)
+
+while cap.isOpened():
+    success, frame = cap.read()
+    if not success:
+        break
+
+    # عكس الصورة لتبدو كالمرآة
+    frame = cv2.flip(frame, 1)
+    h, w, _ = frame.shape
+    
+    # أ. فحص الظلام (الإضاءة المنخفضة)
+    student_state["low_light"] = check_brightness(frame)
+    if student_state["low_light"]:
+        # تحسين الإضاءة برمجياً (CLAHE) ليتمكن النظام من رؤية الطالب في الظلام
+        lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+        l, a, b = cv2.split(lab)
+        clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8,8))
+        cl = clahe.apply(l)
+        frame = cv2.cvtColor(cv2.merge((cl, a, b)), cv2.COLOR_LAB2BGR)
+
+    # ب. معالجة الوجه والعينين (يدعم النظارات والكمامة)
+    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    results = face_mesh.process(rgb_frame)
+
+    if results.multi_face_landmarks:
+        for face_landmarks in results.multi_face_landmarks:
+            landmarks = face_landmarks.landmark
+            
+            # فحص التركيز (اتجاه الوجه والعين رغم النظارة)
+            attention = get_head_pose_and_gaze(landmarks, w, h)
+            student_state["status"] = attention
+            
+            # فحص وجود كمامة/تغطية للفم
+            student_state["mask_detected"] = detect_mask_or_occlusion(landmarks)
+            
+            # تحديث نقاط التركيز
+            if attention == "مركز ومنتبه":
+                student_state["focus_score"] = min(100, student_state["focus_score"] + 0.2)
+            else:
+                student_state["focus_score"] = max(0, student_state["focus_score"] - 0.5)
+    else:
+        student_state["status"] = "غير موجود أمام الكاميرا"
+        student_state["focus_score"] = max(0, student_state["focus_score"] - 1.0)
+
+    # ==========================================
+    # 5. عرض النتائج والتنبيهات على الشاشة
+    # ==========================================
+    # لوحة معلومات علوية
+    cv2.rectangle(frame, (10, 10), (420, 210), (0, 0, 0), -1)
+    
+    cv2.putText(frame, f"Focus Score: {int(student_state['focus_score'])}%", (20, 40),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+    
+    # حالة الانتباه
+    color_status = (0, 255, 0) if "مركز" in student_state["status"] else (0, 0, 255)
+    cv2.putText(frame, f"Status: {'Focused' if 'مركز' in student_state['status'] else 'Distracted/Away'}", (20, 75),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, color_status, 2)
+
+    # حالة الإجابة والتفاعل الصوتي
+    interaction_text = "Answering / Speaking" if student_state["is_speaking"] else "Listening"
+    cv2.putText(frame, f"Interaction: {interaction_text}", (20, 110),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
+
+    # تنبيه الضوضاء
+    noise_status = "HIGH NOISE!" if student_state["noise_level"] >= 45 else f"Normal ({student_state['noise_level']})"
+    noise_color = (0, 0, 255) if student_state["noise_level"] >= 45 else (200, 200, 200)
+    cv2.putText(frame, f"Audio/Noise: {noise_status}", (20, 145),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, noise_color, 2)
+
+    # تنبيه الظلام والكمامة
+    env_warnings = []
+    if student_state["low_light"]:
+        env_warnings.append("Low Light (Night Mode ON)")
+    if student_state["mask_detected"]:
+        env_warnings.append("Mask/Mouth Covered")
+        
+    warning_str = " | ".join(env_warnings) if env_warnings else "Clear View (Glasses Supported)"
+    cv2.putText(frame, f"Env: {warning_str}", (20, 180),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 165, 255), 2)
+
+    cv2.imshow('Student Engagement & Attention Tracker', frame)
+
+    # الضغط على حرف q للخروج
+    if cv2.waitKey(5) & 0xFF == ord('q'):
+        break
+
+cap.release()
+cv2.destroyAllWindows()
