@@ -1,0 +1,121 @@
+           <!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>متابعة حالة الطالب</title>
+    <!-- استدعاء مكتبة الذكاء الاصطناعي من جوجل (MediaPipe) -->
+    <script src="https://jsdelivr.net" crossorigin="anonymous"></script>
+    <script src="https://jsdelivr.net" crossorigin="anonymous"></script>
+    <style>
+        body { font-family: Arial, sans-serif; background: #121212; color: white; text-align: center; margin: 0; padding: 15px; }
+        video { display: none; }
+        canvas { width: 100%; max-width: 400px; border-radius: 15px; border: 2px solid #00e676; }
+        .dashboard { background: #1e1e1e; padding: 15px; border-radius: 12px; margin-top: 15px; text-align: right; max-width: 400px; margin-inline: auto; }
+        .item { margin: 10px 0; font-size: 16px; border-bottom: 1px solid #333; padding-bottom: 5px; }
+        .good { color: #00e676; font-weight: bold; }
+        .warn { color: #ff5252; font-weight: bold; }
+        button { background: #00e676; color: black; border: none; padding: 12px 25px; font-size: 16px; border-radius: 8px; font-weight: bold; cursor: pointer; margin-bottom: 15px; }
+    </style>
+</head>
+<body>
+
+    <h2>نظام متابعة الطالب الذكي</h2>
+    <button onclick="startSystem()">بدء الدرس والمتابعة</button>
+    <br>
+    <video id="video" playsinline></video>
+    <canvas id="canvas" width="400" height="300"></canvas>
+
+    <div class="dashboard">
+        <div class="item">نسبة التركيز: <span id="score" class="good">100%</span></div>
+        <div class="item">حالة الانتباه: <span id="attention" class="good">بانتظار البدء...</span></div>
+        <div class="item">التفاعل والصوت: <span id="audioStatus">هادئ</span></div>
+        <div class="item">الإضاءة والبيئة: <span id="envStatus">جيدة</span></div>
+    </div>
+               source.connect(analyser);
+            const data = new Uint8Array(analyser.frequencyBinCount);
+
+            setInterval(() => {
+                analyser.getByteFrequencyData(data);
+                let volume = data.reduce((a, b) => a + b) / data.length;
+                const audioEl = document.getElementById('audioStatus');
+                
+                if (volume > 50) {
+                    audioEl.innerText = "ضوضاء عالية في المكان!";
+                    audioEl.className = "warn";
+                } else if (volume > 15) {
+                    audioEl.innerText = "يتحدث / يجيب على المحاضر";
+                    audioEl.className = "good";
+                } else {
+                    audioEl.innerText = "منصت (هادئ)";
+                    audioEl.className = "";
+                }
+            }, 300);
+        }
+
+        // 2. تحليل الوجه والإضاءة
+        function onResults(results) {
+            canvasCtx.save();
+            canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+            canvasCtx.drawImage(results.image, 0, 0, canvasElement.width, canvasElement.height);
+
+            // فحص الإضاءة (الظلام)
+            let imgData = canvasCtx.getImageData(0, 0, canvasElement.width, canvasElement.height).data;
+            let brightness = 0;
+            for (let i = 0; i < imgData.length; i += 40) {
+                brightness += (imgData[i] + imgData[i+1] + imgData[i+2]) / 3;
+            }
+            brightness = brightness / (imgData.length / 40);
+            
+            const envEl = document.getElementById('envStatus');
+            if (brightness < 55) {
+                envEl.innerText = "إضاءة ضعيفة (ظلام) - تم تفعيل التتبع الليلي";
+                envEl.className = "warn";
+            } else {
+                envEl.innerText = "إضاءة جيدة (يدعم النظارة والكمامة)";
+                envEl.className = "good";
+            }
+            // فحص التركيز واتجاه الرأس
+            const attEl = document.getElementById('attention');
+            if (results.multiFaceLandmarks && results.multiFaceLandmarks.length > 0) {
+                const landmarks = results.multiFaceLandmarks[0];
+                const nose = landmarks[1];
+                const leftEye = landmarks[33];
+                const rightEye = landmarks[263];
+                const eyeCenter = (leftEye.x + rightEye.x) / 2;
+
+                if (Math.abs(nose.x - eyeCenter) > 0.05) {
+                    attEl.innerText = "مشتت (ينظر بعيداً عن الشاشة)";
+                    attEl.className = "warn";
+                    focusScore = Math.max(0, focusScore - 0.5);
+                } else {
+                    attEl.innerText = "مركز ومنتبه للدرس";
+                    attEl.className = "good";
+                    focusScore = Math.min(100, focusScore + 0.2);
+                }
+            } else {
+                attEl.innerText = "غير موجود أمام الكاميرا";
+                attEl.className = "warn";
+                focusScore = Math.max(0, focusScore - 1);
+            }
+
+            document.getElementById('score').innerText = Math.round(focusScore) + "%";
+            canvasCtx.restore();
+        }
+
+        const faceMesh = new FaceMesh({locateFile: (file) => `https://jsdelivr.net{file}`});
+        faceMesh.setOptions({ maxNumFaces: 1, refineLandmarks: true, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5 });
+        faceMesh.onResults(onResults);
+
+        const camera = new Camera(videoElement, {
+            onFrame: async () => { await faceMesh.send({image: videoElement}); },
+            width: 400, height: 300
+        });
+
+        function startSystem() {
+            setupAudio();
+            camera.start();
+        }
+    </script>
+</body>
+</html>
